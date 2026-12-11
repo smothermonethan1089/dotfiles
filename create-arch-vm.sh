@@ -133,6 +133,18 @@ fi
 [[ ${#missing_src[@]} -eq 0 ]] || warn "not in your repo (those ~/src folders will be missing): ${missing_src[*]}"
 
 # ------------------------------------------------------- existing VM?
+# Leftovers from earlier runs of this (or the older) script: any VM whose
+# boot args point at an archvm-installer kernel, or that is marked unfinished.
+# These can't boot (the installer kernel is gone), so they are replaced.
+for id in $(qm list 2>/dev/null | awk 'NR>1{print $1}'); do
+    cfg="$(qm config "$id" 2>/dev/null)" || continue
+    if grep -q 'archvm-installer-' <<<"$cfg" || grep -q 'archvm-unfinished' <<<"$cfg"; then
+        msg "Removing unfinished installer VM $id from an earlier attempt"
+        qm stop "$id" --skiplock 1 >/dev/null 2>&1 || true
+        qm destroy "$id" --purge 1 --skiplock 1 >/dev/null || warn "could not destroy VM $id"
+        rm -rf "/var/lib/vz/archvm-installer-$id"
+    fi
+done
 existing="$(qm list 2>/dev/null | awk -v n="$VM_NAME" '$2==n{print $1}' | head -1)"
 if [[ -n $existing ]]; then
     if [[ $FORCE -eq 1 ]]; then
@@ -159,9 +171,22 @@ HTTP_PID="" TAIL_PID=""
 cleanup() {
     [[ -n $TAIL_PID ]] && kill "$TAIL_PID" 2>/dev/null
     [[ -n $HTTP_PID ]] && kill "$HTTP_PID" 2>/dev/null
+    # If the install didn't finish, the VM still points at the installer kernel
+    # in $BOOTDIR, which is about to be deleted. Stop it and remove those boot
+    # settings so starting it can't fail with "could not open kernel file";
+    # the next run of this script replaces it.
+    if qm config "$VMID" 2>/dev/null | grep -q "archvm-installer-$VMID"; then
+        qm stop "$VMID" --skiplock 1 >/dev/null 2>&1 || true
+        qm set "$VMID" --delete args >/dev/null 2>&1 || true
+        qm set "$VMID" --ide2 none,media=cdrom \
+            --description "archvm-unfinished: install did not finish. Run create-arch-vm.sh again to replace this VM." \
+            >/dev/null 2>&1 || true
+        printf '%s==>%s VM %s stopped and marked unfinished; run the script again to replace it.\n' "$c_yel" "$c_off" "$VMID" >&2
+    fi
     rm -rf "$WORK" "$BOOTDIR"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 # ------------------------------------------------------------ ISO download
 ISO_FILE="archlinux-x86_64.iso"
