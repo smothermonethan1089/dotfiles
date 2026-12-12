@@ -606,47 +606,58 @@ log "make user-fs"
 "${MK[@]}" user-fs || fail "make user-fs"
 
 # ------------------------------------------------------------- packages
-log "Installing packages from pacman_packages.txt and aur_packages.txt"
-mapfile -t LIST < <(cat "$H/etc/pacman_packages.txt" "$H/etc/aur_packages.txt" | tr -s ' \t' '\n' | awk 'NF && !/^#/ && !seen[$0]++')
-declare -A RENAME=(
-    [compton]=picom                 # renamed upstream (roosta's .xinitrc already runs picom)
-    [mlocate]=plocate               # mlocate dropped from Arch
-    [ttf-iosevka]=ttc-iosevka       # Iosevka is in [extra] as ttc-iosevka
+# pacman_packages.txt -> official repos (anything no longer there: AUR).
+# aur_packages.txt    -> the AUR ONLY, even where Arch now has an official
+# package of the same name. For every AUR package, in order:
+#   1. the live AUR (yay)
+#   2. the archived AUR recipe (official AUR mirror github.com/archlinux/aur,
+#      one branch per package) - for deprecated / removed packages
+#   3. the AUR's -git package
+#   4. only if all AUR builds fail: the official package / a replacement,
+#      listed in the report
+log "Reading pacman_packages.txt and aur_packages.txt"
+words() { tr -s ' \t' '\n' < "$1" | awk 'NF && !/^#/ && !seen[$0]++'; }
+mapfile -t PACLIST < <(words "$H/etc/pacman_packages.txt")
+mapfile -t AURLIST < <(words "$H/etc/aur_packages.txt")
+
+declare -A REPLACE=(            # used only when a package can't be installed from anywhere
+    [compton]=picom             # compton was renamed picom (roosta's .xinitrc runs picom)
+    [mlocate]=plocate
     [java-rhino]=rhino
-    [rust-racer]=rust-analyzer      # racer removed; rust-analyzer replaced it
-)
-declare -A ALT=(
-    [ttf-iosevka-term]="ttc-iosevka ttf-iosevkaterm-nerd"
-    [termite]="termite-git"
-    [neofetch]="fastfetch"
-    [rhino]="java-rhino"
-    [qemu]="qemu-desktop qemu-full"
+    [rust-racer]=rust-analyzer
+    [jdk7-openjdk]=jdk8-openjdk
 )
 declare -A SKIP=(
-    [jdk7-openjdk]="removed from Arch years ago (jdk8-openjdk from the same list is installed)"
     [cargo]="provided by rustup, which is also in the list (they conflict)"
-    [universal-ctags-git]="ctags in the list is universal-ctags now (they conflict)"
-    [joker]="joker-bin in the list provides it (they conflict)"
+    [ctags]="universal-ctags-git from aur_packages.txt provides ctags (they conflict)"
+    [joker]="joker-bin from aur_packages.txt is the same program (they conflict)"
 )
-REPO=() AUR=()
-for p in "${LIST[@]}"; do
+declare -A INAUR=(); for p in "${AURLIST[@]}"; do INAUR[$p]=1; done
+
+REPO=() FROM_AUR=()
+for p in "${PACLIST[@]}"; do
     [[ -n ${SKIP[$p]:-} ]] && { note "skipped $p: ${SKIP[$p]}"; continue; }
-    q="${RENAME[$p]:-$p}"; [[ $q != "$p" ]] && note "$p -> $q (renamed upstream)"
-    if avail "$q"; then REPO+=("$q"); continue; fi
-    pick=""; for a in ${ALT[$q]:-}; do avail "$a" && { pick="$a"; break; }; done
-    if [[ -n $pick ]]; then note "$q -> $pick"; REPO+=("$pick"); else AUR+=("$q"); fi
+    [[ -n ${INAUR[$p]:-} ]] && continue          # also in aur_packages.txt: AUR wins
+    if [[ $p == compton ]]; then note "compton -> picom (renamed upstream; roosta's .xinitrc runs picom)"; REPO+=(picom); continue; fi
+    if avail "$p"; then REPO+=("$p"); else FROM_AUR+=("$p"); fi
+done
+for p in "${AURLIST[@]}"; do
+    [[ -n ${SKIP[$p]:-} ]] && { note "skipped $p: ${SKIP[$p]}"; continue; }
+    FROM_AUR+=("$p")
 done
 # X in a VM + what roosta's .xinitrc / polybar / i3 config call
 for p in xorg-server xorg-xinit xorg-xrdb xorg-xrandr xorg-xset xorg-setxkbmap xf86-input-libinput \
          mesa noto-fonts ttf-dejavu otf-font-awesome ttf-firacode-nerd rxvt-unicode \
-         picom nitrogen dunst feh i3lock xss-lock; do
-    avail "$p" && REPO+=("$p")
+         nitrogen dunst feh i3lock xss-lock; do
+    [[ -n ${INAUR[$p]:-} ]] || { avail "$p" && REPO+=("$p"); }
 done
 mapfile -t REPO < <(printf '%s\n' "${REPO[@]}" | awk '!seen[$0]++')
-log "${#REPO[@]} packages from Arch repos, ${#AUR[@]} from the AUR"
+mapfile -t FROM_AUR < <(printf '%s\n' "${FROM_AUR[@]}" | awk '!seen[$0]++')
+log "${#REPO[@]} packages from the official repos, ${#FROM_AUR[@]} from the AUR"
+
 if ! retry "${PAC[@]}" "${REPO[@]}"; then
     log "Batch install failed — installing one at a time"
-    for p in "${REPO[@]}"; do "${PAC[@]}" "$p" || AUR+=("$p"); done
+    for p in "${REPO[@]}"; do "${PAC[@]}" "$p" || FROM_AUR+=("$p"); done
 fi
 
 log "Installing yay (AUR helper, as in the Makefile)"
@@ -661,24 +672,72 @@ if ! yay --version >/dev/null 2>&1; then
         retry build_aur yay || fail "yay (AUR packages skipped)"
     fi
 fi
-# termite (AUR, maintained fork) builds its own vte; these are its build deps,
-# including glib2-devel which its PKGBUILD forgets to list
+
+# build deps that AUR recipes in this list forget to declare
+# (termite's vte needs glib2-devel; old autotools/cmake recipes)
 "${PAC[@]}" glib2-devel meson ninja vala gperf gtk3 pcre2 gnutls fribidi icu lz4 \
-    gobject-introspection fast_float fmt >/dev/null 2>&1 || true
-yay_one() {
-    as_user yay -S --needed --noconfirm --answerclean None --answerdiff None --answeredit None \
-        --removemake --mflags "--skippgpcheck" "$1" </dev/null
+    gobject-introspection fast_float fmt cmake python-sphinx python-packaging \
+    autoconf automake m4 convmv >/dev/null 2>&1 || true
+
+YAYF=(--noconfirm --answerclean None --answerdiff None --answeredit None --removemake --mflags "--skippgpcheck")
+installed() { pacman -Qq "$1" >/dev/null 2>&1 || pacman -Qqs "^$1\$" >/dev/null 2>&1; }
+satisfied() { pacman -T "$1" >/dev/null 2>&1; }      # dep string already provided?
+
+aur_live() {    # 1. live AUR
+    as_user yay -Si --aur "$1" >/dev/null 2>&1 || return 2
+    as_user yay -S --aur --needed "${YAYF[@]}" "$1" </dev/null || as_user yay -S --aur --needed "${YAYF[@]}" "$1" </dev/null
 }
+aur_archived() {    # 2. archived AUR recipe from github.com/archlinux/aur (branch = package)
+    local p="$1" depth="${2:-0}" dir="$H/etc/build/aur-archive/$1" d
+    (( depth > 3 )) && return 1
+    rm -rf "$dir"
+    as_user git clone -q --depth 1 --branch "$p" https://github.com/archlinux/aur.git "$dir" 2>/dev/null || return 2
+    [[ -f $dir/PKGBUILD ]] || return 2
+    # ftp:// downloads mostly fail today; same files are on https (same checksums)
+    sed -i -E 's#ftp://ftp\.gnu\.org#https://ftp.gnu.org#g; s#ftp://([a-z0-9.-]+\.(org|net|com))/#https://\1/#g' "$dir/PKGBUILD" "$dir/.SRCINFO" 2>/dev/null
+    # AUR dependencies of the old recipe that may no longer be on the live AUR
+    while read -r d; do
+        satisfied "$d" && continue
+        avail "${d%%[<>=]*}" && continue
+        aur_install "${d%%[<>=]*}" $((depth + 1)) || true
+    done < <(sed -nE 's/^\s*(make)?depends = (.*)$/\2/p' "$dir/.SRCINFO" 2>/dev/null)
+    as_user bash -c "cd '$dir' && yay -Bi ${YAYF[*]@Q} ." </dev/null \
+        || as_user bash -c "cd '$dir' && makepkg -si --noconfirm --needed --skippgpcheck" </dev/null
+}
+aur_install() {     # aur_install <pkg> [depth] -> 0 if installed from the AUR in any form
+    local p="$1" depth="${2:-0}" rc
+    installed "$p" && return 0
+    aur_live "$p"; rc=$?
+    [[ $rc == 0 ]] && return 0
+    if [[ $rc == 2 ]]; then echo "  $p is not on the live AUR any more: building its archived AUR recipe"
+    else echo "  $p: live AUR build failed: trying its archived AUR recipe"; fi
+    aur_archived "$p" "$depth" && { note "$p built from its archived AUR recipe (deprecated/removed from the live AUR)"; return 0; }
+    if [[ $p != *-git ]]; then
+        echo "  $p: trying the AUR's $p-git"
+        aur_live "$p-git" && { note "$p -> $p-git (AUR)"; return 0; }
+        aur_archived "$p-git" "$depth" && { note "$p -> $p-git (archived AUR recipe)"; return 0; }
+    fi
+    return 1
+}
+
 if yay --version >/dev/null 2>&1; then
-    for p in "${AUR[@]}"; do
-        ok=0
-        for cand in "$p" ${ALT[$p]:-} "$p-bin" "$p-git"; do
-            [[ $cand == "$p" ]] || echo "  trying $cand instead of $p"
-            if yay_one "$cand" || yay_one "$cand"; then ok=1; [[ $cand == "$p" ]] || note "$p -> $cand"; break; fi
-        done
-        [[ $ok == 1 ]] || fail "AUR: $p (tried ${ALT[$p]:-} $p-bin $p-git)"
+    log "Installing AUR packages: ${FROM_AUR[*]}"
+    for p in "${FROM_AUR[@]}"; do
+        echo "  -> $p"
+        aur_install "$p" && continue
+        # 4. no AUR build worked
+        if avail "$p"; then
+            "${PAC[@]}" "$p" && { note "$p: every AUR build failed, installed the official Arch package instead"; continue; }
+        fi
+        r="${REPLACE[$p]:-}"
+        if [[ -n $r ]] && { installed "$r" || "${PAC[@]}" "$r"; }; then
+            note "$p no longer exists in Arch or the AUR: installed its replacement $r"; continue
+        fi
+        fail "$p: no AUR build worked and it has no official package or replacement"
     done
 fi
+rm -rf "$H/etc/build/aur-archive"
+
 if ! command -v termite >/dev/null; then
     note "termite failed to build: 'termite' launches urxvt with roosta's urxvt config until it does"
     cat > /usr/local/bin/termite <<'EOF'
