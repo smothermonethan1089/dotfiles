@@ -336,8 +336,14 @@ grub-mkconfig -o /boot/grub/grub.cfg
 CHROOT
 
 log "Installing the etc dotfiles from $DOTFILES_REPO (this is the long part)"
-curl -fsSL --retry 5 "$HOST_URL/etc-setup.sh" -o /mnt/var/tmp/etc-setup.sh
-curl -fsSL --retry 5 "$HOST_URL/dotfiles-sync" -o /mnt/var/tmp/dotfiles-sync
+# etc-setup.sh, dotfiles-sync and the built-in etc zip are packed at the end
+# of this script, so nothing else has to be fetched from the Proxmox host.
+payload() { sed -n "/^__PAYLOAD_$1__\$/,/^__END_$1__\$/p" "$0" | sed '1d;$d' | base64 -d; }
+mkdir -p /mnt/var/tmp
+payload ETCSETUP > /mnt/var/tmp/etc-setup.sh
+payload DOTSYNC  > /mnt/var/tmp/dotfiles-sync
+payload ETCZIP   > /mnt/var/tmp/etc-builtin.zip
+[[ -s /mnt/var/tmp/etc-setup.sh && -s /mnt/var/tmp/dotfiles-sync ]] || { echo "installer payload missing"; false; }
 SETUP_STATUS=ok
 arch-chroot /mnt env VM_USER="$VM_USER" DOTFILES_REPO="$DOTFILES_REPO" HOST_URL="$HOST_URL" \
     bash /var/tmp/etc-setup.sh || SETUP_STATUS=warnings
@@ -348,6 +354,7 @@ umount -R /mnt
 echo "ARCHVM_INSTALL_OK dotfiles=$SETUP_STATUS"
 sleep 3
 poweroff
+exit 0
 GUEST
 } > "$SERVE/install.sh"
 
@@ -579,8 +586,8 @@ for z in "$SRC"/*.zip; do
     fi
 done
 if [[ ! -f $H/etc/Makefile ]]; then
-    # your repo has no etc zip: use the copy built into create-arch-vm.sh (served by the host)
-    retry curl -fsSL "$HOST_URL/etc.zip" -o /var/tmp/etc-builtin.zip || { echo "no etc dotfiles available"; exit 1; }
+    # your repo has no etc zip: use the copy built into create-arch-vm.sh
+    [[ -s /var/tmp/etc-builtin.zip ]] || { echo "no etc dotfiles available (built-in copy missing)"; exit 1; }
     tmp="$(mktemp -d)"; bsdtar -xf /var/tmp/etc-builtin.zip -C "$tmp"
     shopt -s dotglob nullglob; top=("$tmp"/*); shopt -u dotglob nullglob
     from="$tmp"; [[ ${#top[@]} -eq 1 && -d ${top[0]} ]] && from="${top[0]}"
@@ -808,6 +815,15 @@ cat "$REPORT"
 ETCSETUP
 
 # ---------------------------------------------------------------- install
+# Pack etc-setup.sh, dotfiles-sync and the built-in etc zip into install.sh:
+# the VM downloads that one file at boot and needs nothing else from this host.
+[[ -f $SERVE/etc.zip ]] || : > "$SERVE/etc.zip"
+{
+    echo
+    for kv in ETCSETUP:etc-setup.sh DOTSYNC:dotfiles-sync ETCZIP:etc.zip; do
+        echo "__PAYLOAD_${kv%%:*}__"; base64 -w 76 "$SERVE/${kv#*:}"; echo "__END_${kv%%:*}__"
+    done
+} >> "$SERVE/install.sh"
 PORT="$(python3 -c 'import socket;s=socket.socket();s.bind(("",0));print(s.getsockname()[1])')"
 ( cd "$SERVE" && exec python3 -m http.server "$PORT" --bind "$HOST_IP" >/dev/null 2>&1 ) &
 HTTP_PID=$!
@@ -830,7 +846,9 @@ qm create "$VMID" --name "$VM_NAME" --ostype l26 --cpu host \
 
 msg "Starting unattended install — expect 45–90 min (~150 packages + AUR builds)."
 msg "Watch it here, or in the web UI: VM $VMID -> Console. Full log: $LOG"
-tail -n +1 -F "$LOG" 2>/dev/null &
+# live log; control codes are stripped so the VM console can't send queries to
+# your terminal (that's what typed ";178R;178R" at your prompt)
+tail -n +1 -F "$LOG" 2>/dev/null > >(sed -u -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/\x1b[()][A-Za-z0-9]//g' -e 's/\x1b[=>78DEHM]//g' -e 's/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]//g' -e 's/\x1b//g') &
 TAIL_PID=$!
 qm start "$VMID"
 
@@ -851,7 +869,9 @@ kill "$TAIL_PID" 2>/dev/null || true; TAIL_PID=""
 echo
 
 if ! grep -aq 'ARCHVM_INSTALL_OK' "$LOG"; then
-    grep -a 'ARCHVM_INSTALL_FAILED' "$LOG" | tail -1 >&2 || true
+    echo "---- last lines of the install log ----" >&2
+    tail -n 30 "$LOG" | sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]//g' >&2
+    echo "---------------------------------------" >&2
     die "install did not finish. Full log: $LOG (VM $VMID will be replaced on the next run)"
 fi
 grep -aq 'dotfiles=warnings' "$LOG" \
