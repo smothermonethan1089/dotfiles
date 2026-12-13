@@ -378,6 +378,9 @@ MON="${MONITOR:-Virtual-1}"
 mode="${1:-}"
 mkdir -p "$STATE"
 exec > >(tee -a "$STATE/log") 2>&1
+# never stop to ask for a GitHub login
+export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
 log() { printf '[dotfiles-sync %(%F %T)T] %s\n' -1 "$*"; }
 
 # ------------------------------------------------------------------- pull
@@ -496,6 +499,39 @@ wallpaper() {
     [[ -f $HOME/.config/nitrogen/nitrogen.cfg ]] || printf '[geometry]\n\n[nitrogen]\nview=icon\nrecurse=true\nsort=alpha\nicon_caps=false\ndirs=%s;\n' "$bg" > "$HOME/.config/nitrogen/nitrogen.cfg"
 }
 
+# GTK + icon theme "oomox-srcery" (what conf/gtk selects), generated from the
+# srcery preset in conf/oomox; rebuilt whenever that preset changes
+rice_gtk() {
+    local preset="$HOME/.config/oomox/colors/srcery" sum cli icons src="$HOME/.local/share/oomox-src"
+    [[ -f $preset ]] || return 0
+    sum="$(sha256sum "$preset" | cut -d' ' -f1)"
+    if [[ -d $HOME/.themes/oomox-srcery && -d $HOME/.icons/oomox-srcery && -f $STATE/oomox.sha \
+          && $(cat "$STATE/oomox.sha") == "$sum" ]]; then return 0; fi
+    log "generating GTK theme + icons 'oomox-srcery' from the srcery preset"
+    cli="$(command -v oomox-cli || true)"
+    icons="$(compgen -G '/opt/oomox/plugins/icons_archdroid/*/change_color.sh' | head -1)"
+    # themix not installed/built, or a newer gdk-pixbuf without gdk-pixbuf-pixdata
+    # (oomox still asks for it): use the generator from its repo, patched to
+    # skip that optional step (GTK loads the PNG assets directly)
+    if [[ -z $cli ]] || ! command -v gdk-pixbuf-pixdata >/dev/null; then
+        [[ -d $src/oomox-gtk-theme ]] || git clone -q --depth 1 https://github.com/themix-project/oomox-gtk-theme "$src/oomox-gtk-theme"
+        command -v gdk-pixbuf-pixdata >/dev/null || \
+            grep -rl 'to-pixdata' "$src/oomox-gtk-theme" 2>/dev/null | xargs -r sed -i -E "s/ *preprocess=[\"']to-pixdata[\"']//g"
+        cli="$src/oomox-gtk-theme/change_color.sh"
+    fi
+    if [[ -z $icons ]]; then
+        [[ -d $src/archdroid-icon-theme ]] || git clone -q --depth 1 https://github.com/themix-project/archdroid-icon-theme "$src/archdroid-icon-theme"
+        icons="$src/archdroid-icon-theme/change_color.sh"
+    fi
+    local ok=1
+    "$cli" -o oomox-srcery -t "$HOME/.themes" "$preset" >"$STATE/oomox-gtk.log" 2>&1 \
+        || { ok=0; log "GTK theme generation failed (see $STATE/oomox-gtk.log)"; }
+    "$icons" -o oomox-srcery -d "$HOME/.icons/oomox-srcery" "$preset" >"$STATE/oomox-icons.log" 2>&1 \
+        || { ok=0; log "icon theme generation failed (see $STATE/oomox-icons.log)"; }
+    [[ $ok == 1 ]] && echo "$sum" > "$STATE/oomox.sha"
+    [[ $ok == 1 ]]
+}
+
 apply() {
     [[ -d $HOME/etc/conf ]] || { log "no ~/etc/conf — nothing to apply"; return 1; }
     local d rc=0
@@ -513,6 +549,7 @@ apply() {
     make -s -C "$HOME/etc" HOST="$HOST" primary_monitor="$MON" -o link-conf "$HOME/.i3/config" || rc=1
     make -s -C "$HOME/etc" HOST="$HOST" -o link-conf rofi dunst || rc=1
     wallpaper
+    rice_gtk || rc=1
     # live reload if i3 is running
     local sock
     sock="$(ls -t /run/user/"$(id -u)"/i3/ipc-socket.* 2>/dev/null | head -1)"
@@ -531,7 +568,8 @@ case "$mode" in
         pull || { log "could not pull $REPO (offline?) — keeping current dotfiles"; exit 1; }
         unpack
         if [[ $CHANGED == 1 || $mode == --force ]]; then apply; exit $?; fi
-        exit 0 ;;
+        # nothing new: still finish the GTK theme if an earlier run couldn't
+        rice_gtk; exit $? ;;
     -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown option: $mode" >&2; exit 2 ;;
 esac
@@ -553,7 +591,9 @@ log()  { printf '\n\e[1;35m==> [etc] %s\e[0m\n' "$*"; }
 fail() { echo "  !! $*"; FAILED+=("$*"); }
 note() { echo "  -- $*"; NOTES+=("$*"); }
 as_user() { runuser -u "$U" -- env HOME="$H" USER="$U" LOGNAME="$U" SHELL=/bin/bash \
-    PATH="$H/.cargo/bin:$H/bin:/usr/local/bin:/usr/bin" MONITOR=Virtual-1 "$@"; }
+    PATH="$H/.cargo/bin:$H/bin:/usr/local/bin:/usr/bin" MONITOR=Virtual-1 \
+    GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false \
+    GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new" "$@"; }
 retry() { local i; for i in 1 2 3; do "$@" && return 0; echo "  (retry $i failed: $*)"; sleep 5; done; return 1; }
 avail() { pacman -Sp --noconfirm --print-format %n "$1" >/dev/null 2>&1; }
 PAC=(pacman -S --needed --noconfirm --ask 4)
@@ -565,6 +605,26 @@ trap 'rm -f /etc/sudoers.d/99-archvm-build' EXIT
 
 # tools the setup and dotfiles-sync rely on
 retry "${PAC[@]}" git make stow rsync libarchive imagemagick curl || fail "base tools"
+
+# Git must never stop to ask for a GitHub username/password. Old plugin and
+# library lists point at repos that were deleted or renamed, and GitHub answers
+# those with a login prompt. So: no prompts (fail instead), and git@github.com:
+# addresses go over public https (no SSH keys needed). System-wide, so zplug,
+# vim-plug, tmux tpm, yay and dotfiles-sync all follow it, now and after boot.
+git config --system credential.interactive false
+git config --system url."https://github.com/".insteadOf "git@github.com:"
+git config --system --add url."https://github.com/".insteadOf "ssh://git@github.com/"
+grep -q '^GIT_TERMINAL_PROMPT=' /etc/environment 2>/dev/null || echo 'GIT_TERMINAL_PROMPT=0' >> /etc/environment
+
+# Compatibility for old AUR code with today's compilers (GCC 15 defaults to
+# C23 and turns old warnings into errors; CMake 4 rejects very old projects).
+mkdir -p /etc/makepkg.conf.d
+cat > /etc/makepkg.conf.d/archvm-compat.conf <<'MKCONF'
+# added by create-arch-vm.sh: lets older AUR packages compile
+CFLAGS+=" -std=gnu17 -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=return-mismatch"
+CXXFLAGS+=" -include cstdint"
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
+MKCONF
 
 # ------------------------------------------------------------ dotfiles-sync
 log "Installing dotfiles-sync (keeps the VM in sync with $DOTFILES_REPO)"
@@ -644,7 +704,8 @@ done
 # X in a VM + what roosta's .xinitrc / polybar / i3 config call
 for p in xorg-server xorg-xinit xorg-xrdb xorg-xrandr xorg-xset xorg-setxkbmap xf86-input-libinput \
          mesa noto-fonts ttf-dejavu otf-font-awesome ttf-firacode-nerd rxvt-unicode \
-         nitrogen dunst feh i3lock xss-lock; do
+         nitrogen dunst feh i3lock xss-lock adwaita-cursors adwaita-icon-theme \
+         sassc librsvg bc gtk-engine-murrine gtk-engines gdk-pixbuf2 inkscape optipng parallel; do
     [[ -n ${INAUR[$p]:-} ]] || { avail "$p" && REPO+=("$p"); }
 done
 mapfile -t REPO < <(printf '%s\n' "${REPO[@]}" | awk '!seen[$0]++')
@@ -755,6 +816,45 @@ EOF
     chmod 755 /usr/local/bin/termite
 fi
 
+# ----------------------------------------------------------------- fonts
+log "Fonts his configs ask for"
+# polybar's icons: FontAwesome5Free / FontAwesome5Brands = Font Awesome 5
+# (no longer on the AUR) -> the official 5.15.4 desktop release
+if ! fc-list | grep -qi 'Font Awesome 5'; then
+    fa=/var/tmp/fa5.zip
+    if retry curl -fsSL -o "$fa" https://github.com/FortAwesome/Font-Awesome/releases/download/5.15.4/fontawesome-free-5.15.4-desktop.zip; then
+        mkdir -p /usr/local/share/fonts/fontawesome5
+        bsdtar -xf "$fa" -C /usr/local/share/fonts/fontawesome5 --strip-components 2 '*/otfs/*.otf' \
+            && note "Font Awesome 5.15.4 installed from its official release (polybar icons)"
+        rm -f "$fa"
+    else
+        fail "Font Awesome 5 download (polybar icons fall back to Font Awesome 6)"
+    fi
+fi
+# names that changed or can't be bought: map them to what's installed
+#   fura code nerd font -> FiraCode Nerd Font  (Nerd Fonts v3 renamed it)
+#   (Essential) PragmataPro -> Iosevka Term     (paid font; Iosevka is its free look-alike)
+cat > /etc/fonts/local.conf <<'FONTCONF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!-- added by create-arch-vm.sh: old font names used by the etc dotfiles -->
+<fontconfig>
+  <alias binding="same"><family>fura code nerd font</family><prefer><family>FiraCode Nerd Font</family></prefer></alias>
+  <alias binding="same"><family>FuraCode Nerd Font</family><prefer><family>FiraCode Nerd Font</family></prefer></alias>
+  <alias binding="same"><family>FuraCode Nerd Font Mono</family><prefer><family>FiraCode Nerd Font Mono</family></prefer></alias>
+  <alias binding="same"><family>FontAwesome5Free</family><prefer><family>Font Awesome 5 Free</family><family>Font Awesome 6 Free</family></prefer></alias>
+  <alias binding="same"><family>FontAwesome5Brands</family><prefer><family>Font Awesome 5 Brands</family><family>Font Awesome 6 Brands</family></prefer></alias>
+  <alias binding="same"><family>Essential PragmataPro</family><prefer><family>Iosevka Term</family></prefer></alias>
+  <alias binding="same"><family>PragmataPro</family><prefer><family>Iosevka Term</family></prefer></alias>
+  <alias binding="same"><family>PragmataPro for Powerline</family><prefer><family>Iosevka Term</family></prefer></alias>
+  <alias binding="same"><family>PragmataPro Mono</family><prefer><family>Iosevka Term</family></prefer></alias>
+</fontconfig>
+FONTCONF
+fc-cache -f >/dev/null 2>&1 || true
+for f in "Iosevka" "Iosevka Term" "FiraCode Nerd Font"; do
+    fc-list : family | grep -qiF "$f" || fail "font '$f' is not installed (ttf-iosevka / ttf-iosevka-term / ttf-firacode-nerd)"
+done
+
 # ------------------------------------------------------ Makefile steps
 log "make save-originals (moves ~/.bash* into ~/backup)"
 "${MK[@]}" save-originals || fail "make save-originals"
@@ -817,7 +917,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 User=$U
-Environment=HOME=$H MONITOR=Virtual-1
+Environment=HOME=$H MONITOR=Virtual-1 GIT_TERMINAL_PROMPT=0
 ExecStart=/usr/local/bin/dotfiles-sync
 EOF
 cat > /etc/systemd/system/dotfiles-sync.timer <<'EOF'
