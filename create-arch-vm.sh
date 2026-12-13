@@ -16,9 +16,9 @@
 #   6. boots it: auto-login on the console, roosta's ~/.zlogin runs startx -> i3
 #
 # Usage (as root on the Proxmox host):
-#   ./create-arch-vm.sh [--force]
+#   ./create-arch-vm.sh
 #
-#   --force       destroy an existing VM with the same name without asking
+#   Existing VMs and ISOs are never deleted, stopped or overwritten.
 #
 # Overrides (environment variables), e.g.
 #   VM_RAM=12288 VM_STORAGE=local-zfs BRIDGE=vmbr1 ./create-arch-vm.sh
@@ -49,10 +49,9 @@ DOTFILES_REPO="${DOTFILES_REPO:-https://github.com/smothermonethan1089/dotfiles.
 ISO_MIRROR="${ISO_MIRROR:-https://geo.mirror.pkgbuild.com/iso/latest}"
 # ---------------------------------------------------------------------------
 
-FORCE=0
 for arg in "$@"; do
     case "$arg" in
-        --force) FORCE=1 ;;
+        --force) echo "note: --force is no longer needed; existing VMs are never touched" ;;
         -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         *.zip) echo "note: ignoring $arg — everything is pulled from your GitHub repo" ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
@@ -132,35 +131,23 @@ else
 fi
 [[ ${#missing_src[@]} -eq 0 ]] || warn "not in your repo (those ~/src folders will be missing): ${missing_src[*]}"
 
-# ------------------------------------------------------- existing VM?
-# Leftovers from earlier runs of this (or the older) script: any VM whose
-# boot args point at an archvm-installer kernel, or that is marked unfinished.
-# These can't boot (the installer kernel is gone), so they are replaced.
+# ------------------------------------------------------- existing VMs
+# Existing VMs are never stopped, changed or deleted. If the name is taken the
+# new VM gets the next free one (archvm-2, archvm-3, ...). Unfinished VMs from
+# earlier runs are only listed so you can delete them yourself if you want.
+taken="$(qm list 2>/dev/null | awk 'NR>1{print $2}')"
+if grep -qx "$VM_NAME" <<<"$taken"; then
+    n=2; while grep -qx "$VM_NAME-$n" <<<"$taken"; do n=$((n + 1)); done
+    msg "A VM named '$VM_NAME' already exists (left untouched); the new VM will be '$VM_NAME-$n'"
+    VM_NAME="$VM_NAME-$n"
+fi
+leftovers=()
 for id in $(qm list 2>/dev/null | awk 'NR>1{print $1}'); do
-    cfg="$(qm config "$id" 2>/dev/null)" || continue
-    if grep -q 'archvm-installer-' <<<"$cfg" || grep -q 'archvm-unfinished' <<<"$cfg"; then
-        msg "Removing unfinished installer VM $id from an earlier attempt"
-        qm stop "$id" --skiplock 1 >/dev/null 2>&1 || true
-        qm destroy "$id" --purge 1 --skiplock 1 >/dev/null || warn "could not destroy VM $id"
-        rm -rf "/var/lib/vz/archvm-installer-$id"
-    fi
+    qm config "$id" 2>/dev/null | grep -q 'archvm-installer-\|archvm-unfinished' && leftovers+=("$id")
 done
-existing="$(qm list 2>/dev/null | awk -v n="$VM_NAME" '$2==n{print $1}' | head -1)"
-if [[ -n $existing ]]; then
-    if [[ $FORCE -eq 1 ]]; then
-        :
-    elif ! qm config "$existing" | grep -q 'archvm-complete'; then
-        msg "Found an unfinished '$VM_NAME' (VM $existing) from an earlier attempt — replacing it"
-    elif [[ -t 0 ]]; then
-        printf '%s==>%s A finished VM "%s" (ID %s) already exists.\n' "$c_yel" "$c_off" "$VM_NAME" "$existing"
-        read -r -p "    Destroy it and build a new one? [y/N] " ans
-        [[ $ans == [yY]* ]] || { msg "Kept VM $existing. Open it in the Proxmox web UI -> Console."; exit 0; }
-    else
-        die "VM '$VM_NAME' (ID $existing) already exists (add --force to rebuild it)"
-    fi
-    msg "Destroying VM $existing"
-    qm stop "$existing" --skiplock 1 >/dev/null 2>&1 || true
-    qm destroy "$existing" --purge 1 --skiplock 1
+if [[ ${#leftovers[@]} -gt 0 ]]; then
+    warn "unfinished VM(s) from earlier runs: ${leftovers[*]} — left untouched. They can't boot;"
+    warn "delete them yourself if you don't need them (web UI -> VM -> More -> Remove)."
 fi
 [[ -d /root/vms/archvm ]] && warn "leftover from the earlier non-Proxmox script: /root/vms/archvm (safe to delete: rm -rf /root/vms/archvm)"
 
@@ -174,14 +161,14 @@ cleanup() {
     # If the install didn't finish, the VM still points at the installer kernel
     # in $BOOTDIR, which is about to be deleted. Stop it and remove those boot
     # settings so starting it can't fail with "could not open kernel file";
-    # the next run of this script replaces it.
+    # This only ever touches the VM created by this run, never other VMs.
     if qm config "$VMID" 2>/dev/null | grep -q "archvm-installer-$VMID"; then
         qm stop "$VMID" --skiplock 1 >/dev/null 2>&1 || true
         qm set "$VMID" --delete args >/dev/null 2>&1 || true
         qm set "$VMID" --ide2 none,media=cdrom \
-            --description "archvm-unfinished: install did not finish. Run create-arch-vm.sh again to replace this VM." \
+            --description "archvm-unfinished: install did not finish. Safe to delete; run create-arch-vm.sh again for a new VM." \
             >/dev/null 2>&1 || true
-        printf '%s==>%s VM %s stopped and marked unfinished; run the script again to replace it.\n' "$c_yel" "$c_off" "$VMID" >&2
+        printf '%s==>%s VM %s (created by this run) stopped and marked unfinished. Delete it in the web UI when you like.\n' "$c_yel" "$c_off" "$VMID" >&2
     fi
     rm -rf "$WORK" "$BOOTDIR"
 }
@@ -189,36 +176,45 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 # ------------------------------------------------------------ ISO download
-ISO_FILE="archlinux-x86_64.iso"
-ISO="$(pvesm path "$ISO_STORAGE:iso/$ISO_FILE")"
-mkdir -p "$(dirname "$ISO")"
+# ISOs are never deleted or overwritten: an existing ISO is reused if it is the
+# current release; otherwise the new release is saved next to it under its own
+# dated name (archlinux-YYYY.MM.DD-x86_64.iso).
+ISO_DIR="$(dirname "$(pvesm path "$ISO_STORAGE:iso/archlinux-x86_64.iso")")"
+mkdir -p "$ISO_DIR"
 
 msg "Checking latest Arch ISO at $ISO_MIRROR"
 curl -fsSL --retry 3 "$ISO_MIRROR/sha256sums.txt" -o "$WORK/sha256sums.txt" \
     || die "could not reach $ISO_MIRROR (set ISO_MIRROR to another mirror's /iso/latest)"
-ISO_NAME="archlinux-x86_64.iso"
-ISO_SUM="$(awk -v f="$ISO_NAME" '$2==f || $2=="*"f {print $1}' "$WORK/sha256sums.txt")"
-if [[ -z $ISO_SUM ]]; then
-    ISO_NAME="$(awk '$2 ~ /^archlinux-[0-9.]+-x86_64\.iso$/ {print $2; exit}' "$WORK/sha256sums.txt")"
-    ISO_SUM="$(awk -v f="$ISO_NAME" '$2==f {print $1}' "$WORK/sha256sums.txt")"
-fi
+DATED="$(awk '$2 ~ /^archlinux-[0-9.]+-x86_64\.iso$/ {print $2; exit}' "$WORK/sha256sums.txt")"
+[[ -n $DATED ]] || DATED="archlinux-x86_64.iso"
+ISO_SUM="$(awk -v f="$DATED" '$2==f || $2=="*"f {print $1}' "$WORK/sha256sums.txt")"
 [[ -n $ISO_SUM ]] || die "could not find the ISO checksum in sha256sums.txt"
 
-if [[ -f $ISO && $(sha256sum "$ISO" | awk '{print $1}') == "$ISO_SUM" ]]; then
+ISO=""
+for f in "$ISO_DIR/$DATED" "$ISO_DIR/archlinux-x86_64.iso" "$ISO_DIR"/archlinux-*.iso; do
+    [[ -f $f ]] || continue
+    if [[ $(sha256sum "$f" | awk '{print $1}') == "$ISO_SUM" ]]; then ISO="$f"; break; fi
+done
+if [[ -n $ISO ]]; then
     msg "Using existing ISO ($ISO)"
 else
+    TARGET="$ISO_DIR/$DATED"
+    n=2; while [[ -e $TARGET ]]; do TARGET="$ISO_DIR/${DATED%.iso}-$n.iso"; n=$((n + 1)); done
     for attempt in 1 2; do
-        msg "Downloading $ISO_NAME -> $ISO (attempt $attempt)"
-        curl -fL --retry 5 -C - --progress-bar "$ISO_MIRROR/$ISO_NAME" -o "$ISO.part" || true
-        if [[ -f $ISO.part && $(sha256sum "$ISO.part" | awk '{print $1}') == "$ISO_SUM" ]]; then
-            mv -f "$ISO.part" "$ISO"; break
+        msg "Downloading $DATED -> $TARGET (attempt $attempt)"
+        curl -fL --retry 5 -C - --progress-bar "$ISO_MIRROR/$DATED" -o "$TARGET.part" || true
+        if [[ -f $TARGET.part && $(sha256sum "$TARGET.part" | awk '{print $1}') == "$ISO_SUM" ]]; then
+            mv "$TARGET.part" "$TARGET"; ISO="$TARGET"; break
         fi
-        warn "checksum mismatch, discarding partial download"
-        rm -f "$ISO.part"
+        if [[ -f $TARGET.part ]]; then
+            bad="$TARGET.part.bad-$(date +%s)"; mv "$TARGET.part" "$bad"
+            warn "checksum mismatch: kept the bad download as $bad (you can delete it)"
+        fi
         [[ $attempt -eq 2 ]] && die "ISO download failed checksum twice"
     done
     msg "ISO verified (sha256 OK)"
 fi
+ISO_FILE="$(basename "$ISO")"
 
 # ------------------------------------------- extract kernel + boot options
 msg "Extracting installer kernel from ISO"
@@ -920,7 +916,7 @@ while qm status "$VMID" | grep -q running; do
         die "the installer never started its script after 15 minutes. Usually one of:
     - no DHCP server on bridge $BRIDGE (the VM must get an IP; set BRIDGE=...)
     - the Proxmox firewall blocks the VM from reaching $HOST_IP:$PORT
-    Log: $LOG   (VM $VMID left in place; it will be replaced on the next run)"
+    Log: $LOG   (VM $VMID, created by this run, is stopped; delete it in the web UI when you like)"
     fi
 done
 sleep 1
@@ -931,7 +927,7 @@ if ! grep -aq 'ARCHVM_INSTALL_OK' "$LOG"; then
     echo "---- last lines of the install log ----" >&2
     tail -n 30 "$LOG" | sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]//g' >&2
     echo "---------------------------------------" >&2
-    die "install did not finish. Full log: $LOG (VM $VMID will be replaced on the next run)"
+    die "install did not finish. Full log: $LOG (VM $VMID, created by this run, is stopped; delete it in the web UI when you like)"
 fi
 grep -aq 'dotfiles=warnings' "$LOG" \
     && warn "Installed, but some items failed — see ~/etc-setup-report.txt in the VM (or $LOG)"
