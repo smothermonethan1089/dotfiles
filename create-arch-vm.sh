@@ -604,7 +604,7 @@ chmod 440 /etc/sudoers.d/99-archvm-build
 trap 'rm -f /etc/sudoers.d/99-archvm-build' EXIT
 
 # tools the setup and dotfiles-sync rely on
-retry "${PAC[@]}" git make stow rsync libarchive imagemagick curl || fail "base tools"
+retry "${PAC[@]}" git make stow rsync libarchive imagemagick curl expac || fail "base tools"
 
 # Git must never stop to ask for a GitHub username/password. Old plugin and
 # library lists point at repos that were deleted or renamed, and GitHub answers
@@ -669,8 +669,11 @@ log "make user-fs"
 #   2. the archived AUR recipe (official AUR mirror github.com/archlinux/aur,
 #      one branch per package) - for deprecated / removed packages
 #   3. the AUR's -git package
-#   4. only if all AUR builds fail: the official package / a replacement,
-#      listed in the report
+#   4. the official Arch repos (archlinux.org/packages), incl. packages that
+#      were renamed and now "provide" the old name
+#   5. the Arch Linux Archive (archive.archlinux.org): the last official build
+#      of packages Arch has since removed (jdk7-openjdk, java-rhino, mlocate...)
+#   6. only then a modern replacement; every fallback is listed in the report
 log "Reading pacman_packages.txt and aur_packages.txt"
 words() { tr -s ' \t' '\n' < "$1" | awk 'NF && !/^#/ && !seen[$0]++'; }
 mapfile -t PACLIST < <(words "$H/etc/pacman_packages.txt")
@@ -777,22 +780,53 @@ aur_install() {     # aur_install <pkg> [depth] -> 0 if installed from the AUR i
     return 1
 }
 
-if yay --version >/dev/null 2>&1; then
-    log "Installing AUR packages: ${FROM_AUR[*]}"
-    for p in "${FROM_AUR[@]}"; do
-        echo "  -> $p"
-        aur_install "$p" && continue
-        # 4. no AUR build worked
-        if avail "$p"; then
-            "${PAC[@]}" "$p" && { note "$p: every AUR build failed, installed the official Arch package instead"; continue; }
-        fi
-        r="${REPLACE[$p]:-}"
-        if [[ -n $r ]] && { installed "$r" || "${PAC[@]}" "$r"; }; then
-            note "$p no longer exists in Arch or the AUR: installed its replacement $r"; continue
-        fi
-        fail "$p: no AUR build worked and it has no official package or replacement"
-    done
-fi
+# 4. official repos, by exact name or by what a package provides
+official() {
+    local p="$1" prov
+    if avail "$p"; then "${PAC[@]}" "$p" && return 0; fi
+    # renamed packages: an official package that provides the old name
+    prov="$(expac -S '%n %P' 2>/dev/null | awk -v w="$p" '{for (i=2;i<=NF;i++){x=$i; sub(/[<>=].*/,"",x); if (x==w){print $1; exit}}}')"
+    [[ -n $prov ]] && "${PAC[@]}" "$prov" && { note "$p: installed $prov from the official repos (it provides $p)"; return 0; }
+    return 1
+}
+
+# 5. the Arch Linux Archive: last official build of a package Arch removed
+ARCHIVE=https://archive.archlinux.org/packages
+arch_archive() {
+    local p="$1" idx f tmp conf
+    idx="$(curl -fsSL --retry 3 "$ARCHIVE/${p:0:1}/$p/" 2>/dev/null)" || return 1
+    # newest x86_64/any build (skip .sig files)
+    f="$(grep -oE 'href="[^"]+-(x86_64|any)\.pkg\.tar\.(zst|xz)"' <<<"$idx" | sed -E 's/^href="//; s/"$//' \
+         | grep -E "^${p//+/\\+}-[^-]+-[^-]+-(x86_64|any)\.pkg" | sort -V | tail -1)"
+    [[ -n $f ]] || return 1
+    echo "  $p: installing its last official build from the Arch Linux Archive ($f)"
+    pacman -U --needed --noconfirm --ask 4 "$ARCHIVE/${p:0:1}/$p/$f" && return 0
+    # Some archived packages were signed by packagers whose keys have since
+    # expired; the file comes from Arch's own archive over https, so retry
+    # without the key check for this one package.
+    tmp="/var/tmp/$f"; conf=/var/tmp/pacman-archive.conf
+    curl -fsSL --retry 3 -o "$tmp" "$ARCHIVE/${p:0:1}/$p/$f" || return 1
+    sed -E 's/^#?\s*LocalFileSigLevel.*/LocalFileSigLevel = Optional/' /etc/pacman.conf > "$conf"
+    grep -q '^LocalFileSigLevel' "$conf" || sed -i 's/^\[options\]/[options]\nLocalFileSigLevel = Optional/' "$conf"
+    pacman -U --needed --noconfirm --ask 4 --config "$conf" "$tmp"; local rc=$?
+    rm -f "$tmp" "$conf"
+    [[ $rc == 0 ]] && note "$p: archived build installed without the expired-key check (from archive.archlinux.org)"
+    return $rc
+}
+
+HAVE_YAY=0; yay --version >/dev/null 2>&1 && HAVE_YAY=1
+log "Installing AUR packages: ${FROM_AUR[*]}"
+for p in "${FROM_AUR[@]}"; do
+    echo "  -> $p"
+    [[ $HAVE_YAY == 1 ]] && aur_install "$p" && continue
+    official "$p" && { note "$p: no AUR build worked, installed the official Arch package"; continue; }
+    arch_archive "$p" && { note "$p: removed from Arch, installed its last official build from the Arch Linux Archive"; continue; }
+    r="${REPLACE[$p]:-}"
+    if [[ -n $r ]] && { installed "$r" || "${PAC[@]}" "$r"; }; then
+        note "$p: not in the AUR, Arch or the Arch Linux Archive: installed its replacement $r"; continue
+    fi
+    fail "$p: not installable from the AUR, Arch's repos or the Arch Linux Archive"
+done
 rm -rf "$H/etc/build/aur-archive"
 
 if ! command -v termite >/dev/null; then
